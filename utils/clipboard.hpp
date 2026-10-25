@@ -15,6 +15,7 @@
 #include <thread>
 #include <unistd.h>
 #include <csignal>
+#include <cerrno>
 
 namespace cb {
     class Clipboard {
@@ -74,6 +75,7 @@ namespace cb {
                 return false;
             }
             if (pid == 0) {
+                setpgid(0, 0);
                 execlp("wl-paste", "wl-paste",
                        "--type", "text",
                        "--no-newline",
@@ -89,13 +91,26 @@ namespace cb {
 
         void stop() {
             if (!running_.exchange(false)) return;
+            if (worker_.joinable()) worker_.join();
+
             if (paste_pid_ > 0) {
-                kill(paste_pid_, SIGTERM);
-                int status;
-                waitpid(paste_pid_, &status, 0);
+                kill(-paste_pid_, SIGTERM);
+                bool exited = false;
+                for (int i = 0; i < 20; ++i) {
+                    int status;
+                    pid_t r = waitpid(paste_pid_, &status, WNOHANG);
+                    if (r == paste_pid_ || (r < 0 && errno == ECHILD)) {
+                        exited = true;
+                        break;
+                    }
+                    usleep(50 * 1000);
+                }
+                if (!exited) {
+                    kill(-paste_pid_, SIGKILL);
+                    waitpid(paste_pid_, nullptr, 0);
+                }
                 paste_pid_ = -1;
             }
-            if (worker_.joinable()) worker_.join();
             if (!fifo_path_.empty()) {
                 unlink(fifo_path_.c_str());
                 fifo_path_.clear();
@@ -132,7 +147,7 @@ namespace cb {
             while ((n = fread(buf, 1, sizeof(buf), stdin)) > 0) {
                 data.append(buf, n);
             }
-            int fd = open(fifo_path.c_str(), O_WRONLY);
+            int fd = open(fifo_path.c_str(), O_WRONLY | O_NONBLOCK);
             if (fd < 0) return; // 主进程可能已退出, 静默放弃
             data.push_back('\0'); // 消息分隔符
             size_t off = 0;
@@ -152,19 +167,25 @@ namespace cb {
             char chunk[4096];
             while (running_) {
                 struct pollfd pfd{fd, POLLIN, 0};
-                int pr = poll(&pfd, 1, 500);
-                if (pr <= 0) continue;
+                int pr = poll(&pfd, 1, 200);
+                if (pr < 0) {
+                    if (errno == EINTR) continue;
+                    break;
+                }
+                if (pr == 0) continue;
+                if (pfd.revents & (POLLERR | POLLNVAL)) break;
 
                 if (pfd.revents & POLLIN) {
                     while (true) {
                         ssize_t n = read(fd, chunk, sizeof(chunk));
                         if (n > 0) {
                             buffer.append(chunk, static_cast<size_t>(n));
+                        } else if (n < 0 && errno == EINTR) {
+                            continue;
                         } else {
-                            break;
+                            break; // EAGAIN 或 EOF
                         }
                     }
-
                     size_t pos;
                     while ((pos = buffer.find('\0')) != std::string::npos) {
                         std::string text = buffer.substr(0, pos);
