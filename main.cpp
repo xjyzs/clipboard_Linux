@@ -79,8 +79,8 @@ int main(const int argc, char **argv) {
     } catch (const exception &e) {
     }
     // 首次不发送剪贴板内容
-    bool isFirstLaunch = true;
-    bool ok = clip.watch([&isFirstLaunch](const string &text) {
+    static std::atomic isFirstLaunch = true;
+    bool ok = clip.watch([](const string &text) {
         if (!isFirstLaunch)sio_client.socket()->emit("message", text);
         else isFirstLaunch = false;
     });
@@ -99,5 +99,9 @@ int main(const int argc, char **argv) {
     });
 
     ui->run();
+
+    clip.stop();
+    sio_client.clear_con_listeners();
+    sio_client.sync_close();
     return 0;
 }
