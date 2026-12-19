@@ -1,0 +1,258 @@
+diff --git a/src/internal/sio_client_impl.cpp b/src/internal/sio_client_impl.cpp
+index 53cfe53..516b587 100644
+--- a/src/internal/sio_client_impl.cpp
++++ b/src/internal/sio_client_impl.cpp
+@@ -41,4 +41,7 @@ namespace sio
+         m_reconn_attempts(0xFFFFFFFF),
+         m_reconn_made(0)
++#if SIO_TLS
++        , m_use_tls(false)
++#endif
+     {
+         using websocketpp::log::alevel;
+@@ -46,4 +49,8 @@ namespace sio
+         m_client.clear_access_channels(alevel::all);
+         m_client.set_access_channels(alevel::connect|alevel::disconnect|alevel::app);
++#if SIO_TLS
++        m_plain_client.clear_access_channels(alevel::all);
++        m_plain_client.set_access_channels(alevel::connect|alevel::disconnect|alevel::app);
++#endif
+ #endif
+         // Initialize the Asio transport policy
+@@ -59,4 +66,9 @@ namespace sio
+ #if SIO_TLS
+         m_client.set_tls_init_handler(std::bind(&client_impl::on_tls_init,this,_1));
++        m_plain_client.init_asio(&m_client.get_io_service());
++        m_plain_client.set_open_handler(std::bind(&client_impl::on_open,this,_1));
++        m_plain_client.set_close_handler(std::bind(&client_impl::on_close,this,_1));
++        m_plain_client.set_fail_handler(std::bind(&client_impl::on_fail,this,_1));
++        m_plain_client.set_message_handler(std::bind(&client_impl::on_plain_message,this,_1,_2));
+ #endif
+         m_packet_mgr.set_decode_callback(std::bind(&client_impl::on_decode,this,_1));
+@@ -169,4 +181,8 @@ namespace sio
+         m_client.clear_access_channels(websocketpp::log::alevel::all);
+         m_client.set_access_channels(websocketpp::log::alevel::connect | websocketpp::log::alevel::disconnect | websocketpp::log::alevel::app);
++#if SIO_TLS
++        m_plain_client.clear_access_channels(websocketpp::log::alevel::all);
++        m_plain_client.set_access_channels(websocketpp::log::alevel::connect | websocketpp::log::alevel::disconnect | websocketpp::log::alevel::app);
++#endif
+     }
+ 
+@@ -174,4 +190,7 @@ namespace sio
+     {
+         m_client.clear_access_channels(websocketpp::log::alevel::all);
++#if SIO_TLS
++        m_plain_client.clear_access_channels(websocketpp::log::alevel::all);
++#endif
+     }
+ 
+@@ -179,4 +198,7 @@ namespace sio
+     {
+         m_client.set_access_channels(websocketpp::log::alevel::all);
++#if SIO_TLS
++        m_plain_client.set_access_channels(websocketpp::log::alevel::all);
++#endif
+     }
+ 
+@@ -226,7 +248,13 @@ namespace sio
+         do{
+             websocketpp::uri uo(uri);
++            if (!uo.get_valid()) {
++                m_client.get_alog().write(websocketpp::log::alevel::app,
++                                          "Invalid URI: "+uri);
++                break;
++            }
+             ostringstream ss;
+ #if SIO_TLS
+-            ss<<"wss://";
++            m_use_tls = uo.get_secure();
++            ss<<(m_use_tls ? "wss://" : "ws://");
+ #else
+             ss<<"ws://";
+@@ -250,4 +278,33 @@ namespace sio
+             ss<<"&t="<<time(NULL)<<queryString;
+             lib::error_code ec;
++#if SIO_TLS
++            if (m_use_tls) {
++                client_type::connection_ptr con = m_client.get_connection(ss.str(), ec);
++                if (ec) {
++                    m_client.get_alog().write(websocketpp::log::alevel::app,
++                                              "Get Connection Error: "+ec.message());
++                    break;
++                }
++
++                for( auto&& header: m_http_headers ) {
++                    con->replace_header(header.first, header.second);
++                }
++
++                m_client.connect(con);
++            } else {
++                plain_client_type::connection_ptr con = m_plain_client.get_connection(ss.str(), ec);
++                if (ec) {
++                    m_plain_client.get_alog().write(websocketpp::log::alevel::app,
++                                                    "Get Connection Error: "+ec.message());
++                    break;
++                }
++
++                for( auto&& header: m_http_headers ) {
++                    con->replace_header(header.first, header.second);
++                }
++
++                m_plain_client.connect(con);
++            }
++#else
+             client_type::connection_ptr con = m_client.get_connection(ss.str(), ec);
+             if (ec) {
+@@ -262,4 +319,5 @@ namespace sio
+ 
+             m_client.connect(con);
++#endif
+             return;
+         }
+@@ -286,5 +344,13 @@ namespace sio
+         {
+             lib::error_code ec;
++#if SIO_TLS
++            if (m_use_tls) {
++                m_client.close(m_con, code, reason, ec);
++            } else {
++                m_plain_client.close(m_con, code, reason, ec);
++            }
++#else
+             m_client.close(m_con, code, reason, ec);
++#endif
+         }
+     }
+@@ -295,5 +361,13 @@ namespace sio
+         {
+             lib::error_code ec;
++#if SIO_TLS
++            if (m_use_tls) {
++                m_client.send(m_con,*payload_ptr,opcode,ec);
++            } else {
++                m_plain_client.send(m_con,*payload_ptr,opcode,ec);
++            }
++#else
+             m_client.send(m_con,*payload_ptr,opcode,ec);
++#endif
+             if(ec)
+             {
+@@ -315,5 +389,13 @@ namespace sio
+         {
+             lib::error_code ec;
++#if SIO_TLS
++            if (m_use_tls) {
++                this->m_client.send(this->m_con, *payload, frame::opcode::text, ec);
++            } else {
++                this->m_plain_client.send(this->m_con, *payload, frame::opcode::text, ec);
++            }
++#else
+             this->m_client.send(this->m_con, *payload, frame::opcode::text, ec);
++#endif
+         });
+         if(!m_ping_timeout_timer)
+@@ -438,4 +520,25 @@ namespace sio
+         lib::error_code ec;
+         close::status::value code = close::status::normal;
++#if SIO_TLS
++        if (m_use_tls) {
++            client_type::connection_ptr conn_ptr = m_client.get_con_from_hdl(con, ec);
++            if (ec) {
++                LOG("OnClose get conn failed"<<ec<<endl);
++            }
++            else
++            {
++                code = conn_ptr->get_local_close_code();
++            }
++        } else {
++            plain_client_type::connection_ptr conn_ptr = m_plain_client.get_con_from_hdl(con, ec);
++            if (ec) {
++                LOG("OnClose get conn failed"<<ec<<endl);
++            }
++            else
++            {
++                code = conn_ptr->get_local_close_code();
++            }
++        }
++#else
+         client_type::connection_ptr conn_ptr  = m_client.get_con_from_hdl(con, ec);
+         if (ec) {
+@@ -446,4 +549,5 @@ namespace sio
+             code = conn_ptr->get_local_close_code();
+         }
++#endif
+         
+         m_con.reset();
+@@ -492,4 +596,17 @@ namespace sio
+         m_packet_mgr.put_payload(msg->get_payload());
+     }
++
++#if SIO_TLS
++    void client_impl::on_plain_message(connection_hdl, plain_client_type::message_ptr msg)
++    {
++        if (m_ping_timeout_timer) {
++            asio::error_code ec;
++            m_ping_timeout_timer->expires_from_now(milliseconds(m_ping_timeout),ec);
++            m_ping_timeout_timer->async_wait(std::bind(&client_impl::timeout_pong, this, std::placeholders::_1));
++        }
++        // Parse the incoming message according to socket.IO rules
++        m_packet_mgr.put_payload(msg->get_payload());
++    }
++#endif
+     
+     void client_impl::on_handshake(message::ptr const& message)
+@@ -537,5 +654,13 @@ failed:
+         m_packet_mgr.encode(p, [&](bool /*isBin*/,shared_ptr<const string> payload)
+         {
++#if SIO_TLS
++            if (m_use_tls) {
++                this->m_client.send(this->m_con, *payload, frame::opcode::text);
++            } else {
++                this->m_plain_client.send(this->m_con, *payload, frame::opcode::text);
++            }
++#else
+             this->m_client.send(this->m_con, *payload, frame::opcode::text);
++#endif
+         });
+ 
+diff --git a/src/internal/sio_client_impl.h b/src/internal/sio_client_impl.h
+index 34db186..7f82ddb 100644
+--- a/src/internal/sio_client_impl.h
++++ b/src/internal/sio_client_impl.h
+@@ -17,4 +17,5 @@
+ #include <websocketpp/config/debug_asio.hpp>
+ typedef websocketpp::config::debug_asio_tls client_config;
++typedef websocketpp::config::debug_asio plain_client_config;
+ #else
+ #include <websocketpp/config/debug_asio_no_tls.hpp>
+@@ -25,4 +26,5 @@ typedef websocketpp::config::debug_asio client_config;
+ #include <websocketpp/config/asio_client.hpp>
+ typedef websocketpp::config::asio_tls_client client_config;
++typedef websocketpp::config::asio_client plain_client_config;
+ #else
+ #include <websocketpp/config/asio_no_tls_client.hpp>
+@@ -50,4 +52,7 @@ namespace sio
+     
+     typedef websocketpp::client<client_config> client_type;
++#if SIO_TLS
++    typedef websocketpp::client<plain_client_config> plain_client_type;
++#endif
+     
+     class client_impl {
+@@ -173,4 +178,7 @@ namespace sio
+ 
+         void on_message(connection_hdl con, client_type::message_ptr msg);
++#if SIO_TLS
++        void on_plain_message(connection_hdl con, plain_client_type::message_ptr msg);
++#endif
+ 
+         //socketio callbacks
+@@ -195,4 +203,8 @@ namespace sio
+         connection_hdl m_con;
+         client_type m_client;
++#if SIO_TLS
++        plain_client_type m_plain_client;
++        bool m_use_tls;
++#endif
+         // Socket.IO server settings
+         std::string m_sid;

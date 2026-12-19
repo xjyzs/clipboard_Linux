@@ -1,6 +1,9 @@
 #pragma once
 
 #include <atomic>
+#include <cerrno>
+#include <csignal>
+#include <cstdint>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -9,13 +12,14 @@
 #include <mutex>
 #include <poll.h>
 #include <string>
+#include <sys/socket.h>
 #include <sys/stat.h>
 #include <sys/types.h>
+#include <sys/un.h>
 #include <sys/wait.h>
 #include <thread>
+#include <time.h>
 #include <unistd.h>
-#include <csignal>
-#include <cerrno>
 
 namespace cb {
     class Clipboard {
@@ -33,23 +37,74 @@ namespace cb {
         static bool bootstrap(int argc, char **argv) {
             if (argc > 0) self_argv0() = argv[0];
             if (argc >= 3 && std::strcmp(argv[1], "--wlclip-notify") == 0) {
-                relay_stdin_to_fifo(argv[2]);
+                relay_stdin_to_socket(argv[2]);
                 return true;
             }
             return false;
         }
 
         bool copy(const std::string &text) {
+            if (text.empty()) return false;
+
+            std::string prev_text;
+            bool had_prev = false;
             {
+                // 先记录目标文本，防止 wl-copy 触发 watch 后被当作外部变化重复上报
                 std::lock_guard<std::mutex> lock(self_mutex_);
+                prev_text = last_self_text_;
+                had_prev = has_last_self_text_;
                 last_self_text_ = text;
-                skip_next_matching_ = true;
+                has_last_self_text_ = true;
             }
-            FILE *pipe = popen("wl-copy", "w");
-            if (!pipe) return false;
-            fwrite(text.data(), 1, text.size(), pipe);
-            int rc = pclose(pipe);
-            return rc == 0;
+
+            auto rollback = [&]() {
+                std::lock_guard<std::mutex> lock(self_mutex_);
+                if (last_self_text_ == text) {
+                    last_self_text_ = std::move(prev_text);
+                    has_last_self_text_ = had_prev;
+                }
+            };
+
+            int pipefd[2];
+            if (pipe(pipefd) != 0) {
+                rollback();
+                return false;
+            }
+
+            pid_t pid = fork();
+            if (pid < 0) {
+                close(pipefd[0]);
+                close(pipefd[1]);
+                rollback();
+                return false;
+            }
+            if (pid == 0) {
+                close(pipefd[1]);
+                if (dup2(pipefd[0], STDIN_FILENO) < 0) _exit(127);
+                close(pipefd[0]);
+                execlp("wl-copy", "wl-copy", "--type", "text/plain", (char *) nullptr);
+                _exit(127);
+            }
+
+            close(pipefd[0]);
+            bool write_ok = write_all_ignoring_sigpipe(pipefd[1], text.data(), text.size());
+            close(pipefd[1]);
+
+            int status = 0;
+            while (waitpid(pid, &status, 0) < 0) {
+                if (errno != EINTR) {
+                    rollback();
+                    return false;
+                }
+            }
+            bool ok = write_ok && WIFEXITED(status) && WEXITSTATUS(status) == 0;
+            if (!ok) rollback();
+            return ok;
+        }
+
+        bool matches_last_copied(const std::string &text) {
+            std::lock_guard<std::mutex> lock(self_mutex_);
+            return has_last_self_text_ && text == last_self_text_;
         }
 
         bool watch(ChangeCallback cb) {
@@ -61,9 +116,7 @@ namespace cb {
                 return false;
             }
 
-            fifo_path_ = "/tmp/wlclip_" + std::to_string(getpid()) + ".fifo";
-            unlink(fifo_path_.c_str());
-            if (mkfifo(fifo_path_.c_str(), 0600) != 0) {
+            if (!setup_listener_socket()) {
                 running_ = false;
                 return false;
             }
@@ -71,15 +124,16 @@ namespace cb {
             pid_t pid = fork();
             if (pid < 0) {
                 running_ = false;
-                unlink(fifo_path_.c_str());
+                cleanup_listener_socket();
                 return false;
             }
             if (pid == 0) {
+                close(listen_fd_);
                 setpgid(0, 0);
                 execlp("wl-paste", "wl-paste",
                        "--type", "text",
                        "--no-newline",
-                       "--watch", self_exe.c_str(), "--wlclip-notify", fifo_path_.c_str(),
+                       "--watch", self_exe.c_str(), "--wlclip-notify", sock_path_.c_str(),
                        (char *) nullptr);
                 _exit(127); // exec 失败(例如没装 wl-clipboard)
             }
@@ -111,13 +165,12 @@ namespace cb {
                 }
                 paste_pid_ = -1;
             }
-            if (!fifo_path_.empty()) {
-                unlink(fifo_path_.c_str());
-                fifo_path_.clear();
-            }
+            cleanup_listener_socket();
         }
 
     private:
+        static constexpr size_t kMaxClipboardSize = 16 * 1024 * 1024; // 16 MiB
+
         static std::string &self_argv0() {
             static std::string v;
             return v;
@@ -140,33 +193,174 @@ namespace cb {
             return {};
         }
 
-        static void relay_stdin_to_fifo(const std::string &fifo_path) {
+        static bool fill_sockaddr(struct sockaddr_un &addr, const std::string &path) {
+            if (path.empty() || path.size() >= sizeof(addr.sun_path)) return false;
+            std::memset(&addr, 0, sizeof(addr));
+            addr.sun_family = AF_UNIX;
+            std::memcpy(addr.sun_path, path.c_str(), path.size() + 1);
+            return true;
+        }
+
+        bool setup_listener_socket() {
+            const char *runtime_dir = std::getenv("XDG_RUNTIME_DIR");
+            std::string dir = (runtime_dir && runtime_dir[0] != '\0') ? runtime_dir : "/tmp";
+            sock_path_ = dir + "/wlclip_" + std::to_string(getpid()) + ".sock";
+
+            struct sockaddr_un addr{};
+            if (!fill_sockaddr(addr, sock_path_)) {
+                sock_path_.clear();
+                return false;
+            }
+
+            unlink(sock_path_.c_str());
+            int fd = socket(AF_UNIX, SOCK_STREAM | SOCK_NONBLOCK | SOCK_CLOEXEC, 0);
+            if (fd < 0) {
+                sock_path_.clear();
+                return false;
+            }
+            if (bind(fd, reinterpret_cast<struct sockaddr *>(&addr), sizeof(addr)) != 0 ||
+                chmod(sock_path_.c_str(), 0600) != 0 ||
+                listen(fd, 16) != 0) {
+                close(fd);
+                unlink(sock_path_.c_str());
+                sock_path_.clear();
+                return false;
+            }
+            listen_fd_ = fd;
+            return true;
+        }
+
+        void cleanup_listener_socket() {
+            if (listen_fd_ >= 0) {
+                close(listen_fd_);
+                listen_fd_ = -1;
+            }
+            if (!sock_path_.empty()) {
+                unlink(sock_path_.c_str());
+                sock_path_.clear();
+            }
+        }
+
+        static bool write_all_ignoring_sigpipe(int fd, const char *data, size_t size) {
+            // 临时屏蔽当前线程的 SIGPIPE，避免 wl-copy 提前退出杀死主进程
+            sigset_t sigpipe_mask;
+            sigemptyset(&sigpipe_mask);
+            sigaddset(&sigpipe_mask, SIGPIPE);
+            sigset_t old_mask;
+            bool masked = (pthread_sigmask(SIG_BLOCK, &sigpipe_mask, &old_mask) == 0);
+
+            size_t off = 0;
+            bool ok = true;
+            while (off < size) {
+                ssize_t w = write(fd, data + off, size - off);
+                if (w > 0) {
+                    off += static_cast<size_t>(w);
+                } else if (w < 0 && errno == EINTR) {
+                    continue;
+                } else {
+                    ok = false;
+                    break;
+                }
+            }
+
+            if (masked) {
+                if (!sigismember(&old_mask, SIGPIPE)) {
+                    struct timespec zero{0, 0};
+                    while (sigtimedwait(&sigpipe_mask, nullptr, &zero) < 0 && errno == EINTR) {
+                    }
+                }
+                pthread_sigmask(SIG_SETMASK, &old_mask, nullptr);
+            }
+            return ok;
+        }
+
+        static bool send_all(int fd, const void *buf, size_t len) {
+            const char *p = static_cast<const char *>(buf);
+            size_t off = 0;
+            while (off < len) {
+                ssize_t w = send(fd, p + off, len - off, MSG_NOSIGNAL);
+                if (w > 0) {
+                    off += static_cast<size_t>(w);
+                } else if (w < 0 && errno == EINTR) {
+                    continue;
+                } else {
+                    return false;
+                }
+            }
+            return true;
+        }
+
+        static bool recv_exact(int fd, void *buf, size_t len) {
+            char *p = static_cast<char *>(buf);
+            size_t off = 0;
+            while (off < len) {
+                ssize_t r = recv(fd, p + off, len - off, 0);
+                if (r > 0) {
+                    off += static_cast<size_t>(r);
+                } else if (r < 0 && errno == EINTR) {
+                    continue;
+                } else {
+                    return false;
+                }
+            }
+            return true;
+        }
+
+        static void relay_stdin_to_socket(const std::string &sock_path) {
+            // 仅在剪贴板有正常数据时上报
+            if (const char *state = std::getenv("CLIPBOARD_STATE")) {
+                if (std::strcmp(state, "data") != 0) {
+                    return;
+                }
+            }
+
             std::string data;
-            char buf[4096];
+            char buf[8192];
             size_t n;
             while ((n = fread(buf, 1, sizeof(buf), stdin)) > 0) {
+                if (data.size() + n > kMaxClipboardSize) {
+                    return; // 超出上限，避免损坏内容或占用过多内存
+                }
                 data.append(buf, n);
             }
-            int fd = open(fifo_path.c_str(), O_WRONLY | O_NONBLOCK);
-            if (fd < 0) return; // 主进程可能已退出, 静默放弃
-            data.push_back('\0'); // 消息分隔符
-            size_t off = 0;
-            while (off < data.size()) {
-                ssize_t w = write(fd, data.data() + off, data.size() - off);
-                if (w <= 0) break;
-                off += static_cast<size_t>(w);
+            if (data.empty()) return;
+
+            struct sockaddr_un addr{};
+            if (!fill_sockaddr(addr, sock_path)) return;
+
+            int fd = socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0);
+            if (fd < 0) return;
+            if (connect(fd, reinterpret_cast<struct sockaddr *>(&addr), sizeof(addr)) != 0) {
+                close(fd);
+                return;
+            }
+
+            uint64_t len = static_cast<uint64_t>(data.size());
+            if (send_all(fd, &len, sizeof(len))) {
+                send_all(fd, data.data(), data.size());
             }
             close(fd);
         }
 
-        void reader_loop() {
-            int fd = open(fifo_path_.c_str(), O_RDWR | O_NONBLOCK);
-            if (fd < 0) return;
+        void handle_client(int client_fd) {
+            uint64_t len = 0;
+            if (!recv_exact(client_fd, &len, sizeof(len)) || len == 0 || len > kMaxClipboardSize) {
+                close(client_fd);
+                return;
+            }
 
-            std::string buffer;
-            char chunk[4096];
+            std::string text(static_cast<size_t>(len), '\0');
+            if (!recv_exact(client_fd, text.data(), static_cast<size_t>(len))) {
+                close(client_fd);
+                return;
+            }
+            close(client_fd);
+            handle_change(text);
+        }
+
+        void reader_loop() {
             while (running_) {
-                struct pollfd pfd{fd, POLLIN, 0};
+                struct pollfd pfd{listen_fd_, POLLIN, 0};
                 int pr = poll(&pfd, 1, 200);
                 if (pr < 0) {
                     if (errno == EINTR) continue;
@@ -176,46 +370,40 @@ namespace cb {
                 if (pfd.revents & (POLLERR | POLLNVAL)) break;
 
                 if (pfd.revents & POLLIN) {
-                    while (true) {
-                        ssize_t n = read(fd, chunk, sizeof(chunk));
-                        if (n > 0) {
-                            buffer.append(chunk, static_cast<size_t>(n));
-                        } else if (n < 0 && errno == EINTR) {
-                            continue;
-                        } else {
-                            break; // EAGAIN 或 EOF
+                    while (running_) {
+                        int client_fd = accept4(listen_fd_, nullptr, nullptr, SOCK_CLOEXEC);
+                        if (client_fd < 0) {
+                            if (errno == EINTR) continue;
+                            if (errno == EAGAIN || errno == EWOULDBLOCK) break;
+                            break;
                         }
-                    }
-                    size_t pos;
-                    while ((pos = buffer.find('\0')) != std::string::npos) {
-                        std::string text = buffer.substr(0, pos);
-                        buffer.erase(0, pos + 1);
-                        handle_change(text);
+                        handle_client(client_fd);
                     }
                 }
             }
-            close(fd);
         }
 
         void handle_change(const std::string &text) {
             {
-                std::lock_guard lock(self_mutex_);
-                if (skip_next_matching_ && text == last_self_text_) {
-                    skip_next_matching_ = false;
+                std::lock_guard<std::mutex> lock(self_mutex_);
+                if (has_last_self_text_ && text == last_self_text_) {
                     return;
                 }
+                last_self_text_ = text;
+                has_last_self_text_ = true;
             }
             if (callback_) callback_(text);
         }
 
         pid_t paste_pid_ = -1;
-        std::string fifo_path_;
+        int listen_fd_ = -1;
+        std::string sock_path_;
         std::thread worker_;
         std::atomic<bool> running_{false};
         ChangeCallback callback_;
 
         std::mutex self_mutex_;
         std::string last_self_text_;
-        bool skip_next_matching_ = false;
+        bool has_last_self_text_ = false;
     };
 }

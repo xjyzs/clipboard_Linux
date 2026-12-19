@@ -67,8 +67,12 @@ int main(const int argc, char **argv) {
             std::string data = msg->get_string();
             slint::invoke_from_event_loop([ui_weak, data]() {
                 if (auto ui = ui_weak.lock()) {
-                    (*ui)->set_clipText(data.data());
-                    clip.copy(data);
+                    (*ui)->set_clipText(std::string_view(data));
+                    // 如果是本机刚发送/复制的相同文本，不再调用 wl-copy 接管剪贴板，
+                    // 避免把富文本/其他 MIME 类型抹成纯文本。
+                    if (!clip.matches_last_copied(data)) {
+                        clip.copy(data);
+                    }
                 }
             });
         }
@@ -78,11 +82,16 @@ int main(const int argc, char **argv) {
         sio_client.connect(url);
     } catch (const exception &e) {
     }
-    // 首次不发送剪贴板内容
+    // 启动后忽略 wl-paste 立刻回放的初始剪贴板内容
+    const auto start_time = chrono::steady_clock::now();
     static std::atomic isFirstLaunch = true;
-    bool ok = clip.watch([](const string &text) {
-        if (!isFirstLaunch)sio_client.socket()->emit("message", text);
-        else isFirstLaunch = false;
+    bool ok = clip.watch([start_time](const string &text) {
+        if (isFirstLaunch.exchange(false)) {
+            if (chrono::steady_clock::now() - start_time < chrono::milliseconds(1500)) {
+                return;
+            }
+        }
+        sio_client.socket()->emit("message", text);
     });
     if (!ok) ui->set_show_alert(true);
 

@@ -33,7 +33,10 @@ FetchContent_Declare(
         GIT_REPOSITORY https://github.com/socketio/socket.io-client-cpp.git
         GIT_TAG 3.1.0
         PATCH_COMMAND git reset --hard
+        COMMAND git -C lib/asio reset --hard
         COMMAND git apply "${CMAKE_CURRENT_SOURCE_DIR}/patches/sio_path_fix.patch"
+        COMMAND git apply "${CMAKE_CURRENT_SOURCE_DIR}/patches/sio_http_support.patch"
+        COMMAND git -C lib/asio apply "${CMAKE_CURRENT_SOURCE_DIR}/patches/asio_openssl4_fix.patch"
 )
 FetchContent_MakeAvailable(sio)
 FetchContent_Declare(
